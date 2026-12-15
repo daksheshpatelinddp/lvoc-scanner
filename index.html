@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LVOC Scanner</title>
+<style>
+body{font:15px system-ui,sans-serif;margin:12px;background:#0f1419;color:#e6e6e6}
+h1{font-size:18px;margin:0 0 6px}#hdr{margin:6px 0 12px;color:#9aa4b2}
+table{border-collapse:collapse;width:100%}th,td{padding:7px 8px;border-bottom:1px solid #222b36;text-align:right}
+th:first-child,td:first-child{text-align:left}th{color:#9aa4b2;font-weight:500}
+.LONG{color:#3ddc84}.SHORT{color:#ff6b6b}
+tr.TRIGGERED{background:#1d3a2a;font-weight:600}
+button{background:#222b36;color:#e6e6e6;border:0;padding:6px 10px;border-radius:6px}
+.wrap{overflow-x:auto}
+</style></head><body>
+<h1>LVOC Scanner <button id="snd">Enable sound</button></h1>
+<div id="hdr">connecting…</div>
+<div class="wrap"><table>
+<thead><tr><th>Stock</th><th>Side</th><th>Candle</th><th>Vol</th><th>Trigger</th><th>SL</th><th>Qty</th><th>LTP</th><th>Status</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<script>
+const q = new URLSearchParams(location.search).get("api");
+if (q) localStorage.api = q;
+const API = localStorage.api || "";
+let sound = false, seen = new Set(), first = true;
+document.getElementById("snd").onclick = e => { sound = true; e.target.textContent = "Sound on"; beep(); };
+function beep(){ if(!sound) return; const c=new AudioContext(),o=c.createOscillator(); o.connect(c.destination); o.frequency.value=880; o.start(); setTimeout(()=>{o.stop();c.close()},350); }
+async function tick(){
+  const h = document.getElementById("hdr");
+  try {
+    const j = await (await fetch(API + "/api/state")).json();
+    h.textContent = (j.bias ? `Bias: ${j.bias}` : "Bias: waiting for 9:20") +
+      ` | Adv ${j.adv} / Dec ${j.dec} | Stocks ${j.n} | Skipped ${j.skipped} | Last poll ${j.last || "-"}` + (j.err ? ` | ERROR: ${j.err}` : "");
+    let fresh = false;
+    document.getElementById("rows").innerHTML = j.setups.map(s => {
+      const k = s.sym + s.candle + s.status; if (!seen.has(k)) { seen.add(k); fresh = true; }
+      return `<tr class="${s.status}"><td>${s.sym}</td><td class="${s.side}">${s.side}</td><td>${s.candle}</td><td>${s.vol}</td><td>${s.trigger}</td><td>${s.sl}</td><td>${s.qty}</td><td>${s.ltp}</td><td>${s.status}</td></tr>`;
+    }).join("");
+    if (fresh && !first) beep();
+    first = false;
+  } catch (e) { h.textContent = "Backend not reachable (it may be waking up)…"; }
+}
+setInterval(tick, 2000); tick();
+</script></body></html>
