@@ -3,41 +3,123 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LVOC Scanner</title>
 <style>
-body{font:15px system-ui,sans-serif;margin:12px;background:#0f1419;color:#e6e6e6}
-h1{font-size:18px;margin:0 0 6px}#hdr{margin:6px 0 12px;color:#9aa4b2}
-table{border-collapse:collapse;width:100%}th,td{padding:7px 8px;border-bottom:1px solid #222b36;text-align:right}
+body{font:15px system-ui,sans-serif;margin:10px;background:#0f1419;color:#e6e6e6}
+h1{font-size:18px;margin:0 0 6px}#hdr{margin:6px 0 10px;color:#9aa4b2;font-size:13px}
+table{border-collapse:collapse;width:100%}th,td{padding:6px;border-bottom:1px solid #222b36;text-align:right}
 th:first-child,td:first-child{text-align:left}th{color:#9aa4b2;font-weight:500}
-.LONG{color:#3ddc84}.SHORT{color:#ff6b6b}
-tr.TRIGGERED{background:#1d3a2a;font-weight:600}
-button{background:#222b36;color:#e6e6e6;border:0;padding:6px 10px;border-radius:6px}
-.wrap{overflow-x:auto}
+.LONG{color:#3ddc84}.SHORT{color:#ff6b6b}tr.TRIGGERED{background:#1d3a2a;font-weight:600}
+button,input{background:#222b36;color:#e6e6e6;border:0;padding:8px;border-radius:6px;margin:2px 0;width:100%;box-sizing:border-box}
+button{width:auto;padding:8px 12px}.wrap{overflow-x:auto}details{margin-bottom:8px;color:#9aa4b2}
 </style></head><body>
-<h1>LVOC Scanner <button id="snd">Enable sound</button></h1>
-<div id="hdr">connecting…</div>
-<div class="wrap"><table>
-<thead><tr><th>Stock</th><th>Side</th><th>Candle</th><th>Vol</th><th>Trigger</th><th>SL</th><th>Qty</th><th>LTP</th><th>Status</th></tr></thead>
+<h1>LVOC Scanner <button id="start">Start sound + keep screen on</button></h1>
+<details id="cfg"><summary>Settings</summary>
+<input id="api" placeholder="Worker URL (https://xxx.workers.dev)">
+<input id="tgt" placeholder="Telegram bot token (optional)">
+<input id="tgc" placeholder="Telegram chat id (optional)">
+<input id="risk" placeholder="Risk per trade, default 50">
+<button id="save">Save</button></details>
+<div id="hdr">starting…</div>
+<div class="wrap"><table><thead><tr><th>Stock</th><th>Side</th><th>Candle</th><th>Vol</th><th>Trigger</th><th>SL</th><th>Qty</th><th>LTP</th><th>Status</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
 <script>
-const q = new URLSearchParams(location.search).get("api");
-if (q) localStorage.api = q;
-const API = localStorage.api || "";
-let sound = false, seen = new Set(), first = true;
-document.getElementById("snd").onclick = e => { sound = true; e.target.textContent = "Sound on"; beep(); };
-function beep(){ if(!sound) return; const c=new AudioContext(),o=c.createOscillator(); o.connect(c.destination); o.frequency.value=880; o.start(); setTimeout(()=>{o.stop();c.close()},350); }
-async function tick(){
-  const h = document.getElementById("hdr");
-  try {
-    const j = await (await fetch(API + "/api/state")).json();
-    h.textContent = (j.bias ? `Bias: ${j.bias}` : "Bias: waiting for 9:20") +
-      ` | Adv ${j.adv} / Dec ${j.dec} | Stocks ${j.n} | Skipped ${j.skipped} | Last poll ${j.last || "-"}` + (j.err ? ` | ERROR: ${j.err}` : "");
-    let fresh = false;
-    document.getElementById("rows").innerHTML = j.setups.map(s => {
-      const k = s.sym + s.candle + s.status; if (!seen.has(k)) { seen.add(k); fresh = true; }
-      return `<tr class="${s.status}"><td>${s.sym}</td><td class="${s.side}">${s.side}</td><td>${s.candle}</td><td>${s.vol}</td><td>${s.trigger}</td><td>${s.sl}</td><td>${s.qty}</td><td>${s.ltp}</td><td>${s.status}</td></tr>`;
-    }).join("");
-    if (fresh && !first) beep();
-    first = false;
-  } catch (e) { h.textContent = "Backend not reachable (it may be waking up)…"; }
+const LS = localStorage, $ = id => document.getElementById(id);
+const LAST_IDX = 23, POLL = 6000, TOPN = 10;       // candle idx 23 = 11:10 candle, closes 11:15
+const RISK = () => +(LS.risk || 50);
+["api","tgt","tgc","risk"].forEach(k => $(k).value = LS[k] || "");
+$("save").onclick = () => { ["api","tgt","tgc","risk"].forEach(k => LS[k] = $(k).value.trim()); location.reload(); };
+if (!LS.api) $("cfg").open = true;
+
+let sound = false, wake = null;
+$("start").onclick = async () => { sound = true; beep(); try { wake = await navigator.wakeLock.request("screen"); } catch (e) {} $("start").textContent = "Running"; };
+document.addEventListener("visibilitychange", async () => { if (sound && document.visibilityState === "visible") try { wake = await navigator.wakeLock.request("screen"); } catch (e) {} });
+function beep() { if (!sound) return; const c = new AudioContext(), o = c.createOscillator(); o.connect(c.destination); o.frequency.value = 880; o.start(); setTimeout(() => { o.stop(); c.close(); }, 350); }
+function notify(msg) {
+  beep(); navigator.vibrate && navigator.vibrate([200, 100, 200]);
+  if (LS.tgt && LS.tgc) fetch(`https://api.telegram.org/bot${LS.tgt}/sendMessage?chat_id=${LS.tgc}&text=${encodeURIComponent(msg)}`, { mode: "no-cors" }).catch(() => {});
 }
-setInterval(tick, 2000); tick();
+
+const istNow = () => new Date(Date.now() + 19800000);          // use getUTC* to read IST
+const secs = d => d.getUTCHours() * 3600 + d.getUTCMinutes() * 60 + d.getUTCSeconds() + d.getUTCMilliseconds() / 1000 - 33300;  // since 9:15
+const label = j => { const m = 555 + 5 * j; return String(m / 60 | 0).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); };
+const fresh = day => ({ day, stocks: {}, bias: null, cands: null, setups: {}, adv: 0, dec: 0, sent: {}, last: "-", err: "" });
+const dayStr = d => d.toISOString().slice(0, 10);
+let st = JSON.parse(LS.lvoc || "null");
+if (!st || st.day !== dayStr(istNow())) st = fresh(dayStr(istNow()));
+
+function update(rows, t) {
+  const i = Math.floor(t / 300), into = t % 300, S = st.stocks;
+  for (const r of rows) {
+    const s = r.symbol; if (!s || s.includes(" ")) continue;
+    const p = r.lastPrice, v = r.totalTradedVolume;
+    const d = S[s] || (S[s] = { bars: {}, dh: r.dayHigh, dl: r.dayLow });
+    d.pc = r.pChange;
+    let b = d.bars[i];
+    if (!b) {
+      if (d.bars[i - 1]) d.bars[i - 1].v1 = v;                  // close previous bar on first poll after boundary
+      b = d.bars[i] = { o: i === 0 ? r.open : p, h: p, l: p, c: p, v0: v, v1: v, partial: into > 20 };
+    }
+    b.c = p; b.v1 = v;
+    b.h = Math.max(b.h, p, r.dayHigh > d.dh ? r.dayHigh : 0);
+    b.l = Math.min(b.l, p, r.dayLow < d.dl ? r.dayLow : 1e18);
+    d.dh = r.dayHigh; d.dl = r.dayLow;
+  }
+  const pcs = Object.values(S).map(d => d.pc);
+  st.adv = pcs.filter(x => x > 0).length; st.dec = pcs.filter(x => x < 0).length;
+  if (!st.cands && i >= 1 && pcs.length > 50) {                   // freeze bias + candidates at ~9:20
+    st.bias = st.adv > st.dec ? "LONG" : "SHORT";
+    const k = Object.keys(S).sort((a, b) => st.bias === "LONG" ? S[b].pc - S[a].pc : S[a].pc - S[b].pc);
+    st.cands = k.slice(0, TOPN);
+  }
+  if (st.cands) scan(i);
+}
+
+function scan(i) {
+  const side = st.bias, out = {}; let skipped = 0;
+  for (const s of st.cands) {
+    const bars = st.stocks[s].bars, b0 = bars[0];
+    if (!b0 || b0.c === b0.o || (b0.c > b0.o) !== (side === "LONG")) continue;
+    let ok = true; for (let k = 1; k < i; k++) if (!bars[k] || bars[k].partial) ok = false;
+    if (!ok) { skipped++; continue; }                             // missed candles => day's lowest volume unreliable
+    let best = null, run = null;
+    for (let k = 0; k < i; k++) {                                 // running minimum includes first 3 candles
+      const b = bars[k], v = b.v1 - b.v0, opp = side === "LONG" ? b.c < b.o : b.c > b.o;
+      if (k >= 3 && k <= LAST_IDX && opp && run !== null && v < run) best = k;   // latest qualifying wins
+      run = run === null ? v : Math.min(run, v);
+    }
+    if (best === null) continue;
+    const b = bars[best], trig = side === "LONG" ? b.h : b.l, sl = side === "LONG" ? b.l : b.h, rng = b.h - b.l;
+    const hit = Object.entries(bars).some(([k, x]) => k > best && (side === "LONG" ? x.h > trig : x.l < trig));
+    const status = hit ? "TRIGGERED" : "WAIT", qty = rng > 0 ? Math.floor(RISK() / rng) : 0;
+    out[s] = { sym: s, side, candle: label(best), vol: b.v1 - b.v0, trigger: +trig.toFixed(2), sl: +sl.toFixed(2), qty, ltp: bars[i].c, status };
+    const key = s + best + status;
+    if (!st.sent[key]) { st.sent[key] = 1; notify(`${status}: ${side} ${s}\ncandle ${label(best)} vol ${out[s].vol}\ntrigger ${trig} SL ${sl} qty ${qty}`); }
+  }
+  st.setups = out; st.skipped = skipped;
+}
+
+function render() {
+  $("hdr").textContent = (st.bias ? "Bias: " + st.bias : "Bias: waiting for 9:20") + ` | Adv ${st.adv} / Dec ${st.dec} | Last poll ${st.last}` +
+    (st.skipped ? ` | ${st.skipped} stock(s) skipped (missed candles)` : "") + (st.err ? " | ERROR: " + st.err : "");
+  $("rows").innerHTML = Object.values(st.setups).sort((a, b) => (b.status === "TRIGGERED") - (a.status === "TRIGGERED")).map(s =>
+    `<tr class="${s.status}"><td>${s.sym}</td><td class="${s.side}">${s.side}</td><td>${s.candle}</td><td>${s.vol}</td><td>${s.trigger}</td><td>${s.sl}</td><td>${s.qty}</td><td>${s.ltp}</td><td>${s.status}</td></tr>`).join("");
+}
+
+async function poll() {
+  const d = istNow(), t = secs(d), wd = d.getUTCDay();
+  if (wd === 0 || wd === 6 || t < -60 || t > 7800) { st.err = "outside scan window (9:14 to 11:25 IST, Mon-Fri)"; return; }
+  if (!LS.api) { st.err = "set Worker URL in Settings"; return; }
+  const j = await (await fetch(LS.api)).json();
+  if (!j.data) throw new Error(j.error || "NSE returned no data");
+  st.err = ""; st.last = d.toISOString().slice(11, 19);
+  if (t >= 0) update(j.data, t);
+  LS.lvoc = JSON.stringify(st);
+}
+function loop() {
+  poll().catch(e => { st.err = e.message; }).finally(() => {
+    render();
+    const t = secs(istNow()), toClose = 300 - (((t % 300) + 300) % 300);
+    setTimeout(loop, Math.max(500, Math.min(POLL, (toClose + 1) * 1000)));
+  });
+}
+loop();
 </script></body></html>
