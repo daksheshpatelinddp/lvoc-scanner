@@ -1,5 +1,5 @@
 {
-  "name": "nse-proxy",
+  "name": "lvoc-scanner",
   "main": "worker.js",
   "compatibility_date": "2026-12-01"
 }
