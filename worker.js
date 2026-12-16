@@ -13,9 +13,17 @@ const call = () => fetch(URL_, { headers: {
   "Referer": "https://www.nseindia.com/market-data/live-equity-market" } });
 
 export default {
-  async fetch() {
+  async fetch(req) {
     const h = { "Access-Control-Allow-Origin": "*", "Content-Type": "application/json" };
+    const u = new URL(req.url);
     try {
+      if (u.pathname === "/yahoo") {                       // Yahoo 5-min history for the Backtest tab
+        const s = u.searchParams.get("s") || "";
+        if (!/^[A-Z0-9&.\-]{1,20}$/.test(s)) return new Response("bad symbol", { status: 400, headers: h });
+        const y = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?interval=5m&range=60d`,
+          { headers: { "User-Agent": UA }, cf: { cacheTtl: 1800, cacheEverything: true } });
+        return new Response(y.body, { status: y.status, headers: h });
+      }
       if (!cookie || Date.now() - cookieAt > 240000) await getCookie();
       let r = await call();
       if (r.status !== 200) { await getCookie(); r = await call(); }

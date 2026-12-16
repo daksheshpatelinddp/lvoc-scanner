@@ -18,9 +18,22 @@ button{width:auto;padding:8px 12px}.wrap{overflow-x:auto}details{margin-bottom:8
 <input id="tgc" placeholder="Telegram chat id (optional)">
 <input id="risk" placeholder="Risk per trade, default 50">
 <button id="save">Save</button></details>
+<div style="margin:8px 0"><button id="tL">Live</button> <button id="tB">Backtest</button></div>
+<div id="live">
 <div id="hdr">starting…</div>
 <div class="wrap"><table><thead><tr><th>Stock</th><th>Side</th><th>Candle</th><th>Vol</th><th>Trigger</th><th>SL</th><th>Qty</th><th>LTP</th><th>Status</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
+</div>
+<div id="bt" hidden>
+<style>.g{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px}.g label{font-size:12px;color:#9aa4b2}td.l,th.l{text-align:left}</style>
+<div class="g">
+<label>Candidates per side<input id="btop" type="number" value="10"></label>
+<label>Risk per trade (Rs)<input id="brisk" type="number" value="50"></label>
+<label>Max trades per day<input id="bmax" type="number" value="2"></label>
+<label>Last entry time<input id="blast" type="time" value="12:00"></label></div>
+<button id="brun">Run backtest</button> <button id="breload">Reload data</button>
+<div id="bstat" style="margin:8px 0;color:#9aa4b2"></div><div id="btout"></div>
+</div>
 <script>
 const LS = localStorage, $ = id => document.getElementById(id);
 const LAST_IDX = 23, POLL = 6000, TOPN = 10;       // candle idx 23 = 11:10 candle, closes 11:15
@@ -122,4 +135,133 @@ function loop() {
   });
 }
 loop();
+
+// ================= BACKTEST (Yahoo 5-min, last ~60 days) =================
+const EXIT_SLOT = 71;                                   // 15:10 candle closes at 15:15
+const BT = { D: {}, loaded: false };
+const tab = t => { $("live").hidden = t !== "L"; $("bt").hidden = t !== "B"; };
+$("tL").onclick = () => tab("L"); $("tB").onclick = () => tab("B");
+
+function parseYahoo(j) {
+  const r = j.chart.result[0], ts = r.timestamp, q = r.indicators.quote[0], off = r.meta.gmtoffset || 19800;
+  const D = { t: [], o: [], h: [], l: [], c: [], v: [], e: [], days: {} };
+  for (let k = 0; k < ts.length; k++) {
+    if (q.close[k] == null || q.open[k] == null || q.volume[k] == null) continue;
+    const s = ts[k] + off, d = new Date(s * 1000), min = d.getUTCHours() * 60 + d.getUTCMinutes() - 555, slot = min / 5;
+    if (min < 0 || min % 5 || slot >= 75) continue;
+    const day = d.toISOString().slice(0, 10), idx = D.c.length;
+    D.t.push(s); D.o.push(q.open[k]); D.h.push(q.high[k]); D.l.push(q.low[k]); D.c.push(q.close[k]); D.v.push(q.volume[k]);
+    (D.days[day] || (D.days[day] = new Array(75).fill(-1)))[slot] = idx;
+  }
+  const a = 2 / 11; D.c.forEach((x, n) => D.e.push(n ? a * x + (1 - a) * D.e[n - 1] : x));   // EMA10 on continuous 5-min closes
+  return D;
+}
+
+async function loadData() {
+  const base = LS.api.replace(/\/$/, "");
+  const nse = await (await fetch(base)).json();
+  const syms = [...new Set((nse.data || []).map(r => r.symbol).filter(s => s && !s.includes(" ")))];
+  if (syms.length < 50) throw new Error("could not get the F&O list from the Worker");
+  let done = 0, ok = 0; const q = syms.slice(); BT.D = {};
+  const work = async () => {
+    while (q.length) {
+      const s = q.pop();
+      for (let a = 0; a < 2; a++) {
+        try { const r = await fetch(`${base}/yahoo?s=${encodeURIComponent(s + ".NS")}`); if (r.status === 200) { BT.D[s] = parseYahoo(await r.json()); ok++; break; } } catch (e) {}
+      }
+      $("bstat").textContent = `Downloading Yahoo data… ${++done}/${syms.length} (${ok} ok)`;
+    }
+  };
+  await Promise.all([1, 2, 3, 4, 5].map(work));
+  BT.loaded = ok > 50;
+  if (!BT.loaded) throw new Error("Yahoo data failed for most stocks (" + ok + " loaded)");
+}
+
+function trade(D, m, k, su, long, P) {
+  const j = m[k], dir = long ? 1 : -1;
+  const entry = long ? Math.max(D.o[j], su.trig) : Math.min(D.o[j], su.trig), sl = su.sl, R = Math.abs(entry - sl);
+  if (!(R > 0)) return null;
+  const qty = Math.floor(P.risk / R); if (qty < 1) return null;
+  const q1 = qty >> 1, q2 = qty - q1, tgt = entry + dir * 2 * R, out = { k, entry, sl, qty, risk: R * qty };
+  for (const rule of ["A", "B"]) {
+    const rl = qty < 2 ? "B" : rule;                                       // 1 share: always EMA10 / 3:15 / SL
+    let pnl = 0, a = q1 > 0, b = true, last = entry, cur = sl, hit = false;
+    for (let kk = k; kk <= EXIT_SLOT && (a || b); kk++) {
+      const x = m[kk]; if (x < 0) continue;
+      const o = D.o[x], h = D.h[x], l = D.l[x], c = D.c[x]; last = c;
+      if (long ? l <= cur : h >= cur) {                                    // SL first (conservative); cur = entry after 1:2 is reached
+        const px = long ? Math.min(cur, o) : Math.max(cur, o);
+        pnl += dir * (px - entry) * ((a ? q1 : 0) + (b ? q2 : 0)); a = b = false; break;
+      }
+      if (!hit && (long ? h >= tgt : l <= tgt)) { hit = true; cur = entry; if (a) { pnl += dir * (tgt - entry) * q1; a = false; } }  // half 1 at 1:2, SL to entry
+      if (b && rl === "B" && (long ? c < D.e[x] : c > D.e[x])) { pnl += dir * (c - entry) * q2; b = false; }                        // EMA10 exit
+    }
+    if (a || b) pnl += dir * (last - entry) * ((a ? q1 : 0) + (b ? q2 : 0));                          // 3:15 pm exit
+    out["p" + rule] = pnl;
+  }
+  return out;
+}
+
+function sim(D, day, long, P) {
+  const m = D.days[day]; let run = Math.min(D.v[m[0]], D.v[m[1]], D.v[m[2]]), su = null;
+  for (let k = 3; k <= P.last; k++) {
+    const i = m[k]; if (i < 0) continue;
+    if (su && (long ? D.h[i] > su.trig : D.l[i] < su.trig)) return trade(D, m, k, su, long, P);     // entry uses setup from earlier candles
+    if (k <= LAST_IDX && D.v[i] < run && (long ? D.c[i] < D.o[i] : D.c[i] > D.o[i]))
+      su = { trig: long ? D.h[i] : D.l[i], sl: long ? D.l[i] : D.h[i] };
+    run = Math.min(run, D.v[i]);
+  }
+  return null;
+}
+
+function runBT(P) {
+  const syms = Object.keys(BT.D), dates = new Set(), trades = [];
+  syms.forEach(s => Object.keys(BT.D[s].days).forEach(d => dates.add(d)));
+  for (const day of [...dates].sort()) {
+    const el = [];
+    for (const s of syms) {
+      const D = BT.D[s], m = D.days[day]; if (!m) continue;
+      let full = true; for (let k = 0; k <= LAST_IDX; k++) if (m[k] < 0) { full = false; break; }
+      const i0 = m[0]; if (!full || i0 < 1) continue;
+      const prev = D.c[i0 - 1];
+      el.push({ s, pc: (D.c[i0] - prev) / prev, up: D.c[i0] > D.o[i0], dn: D.c[i0] < D.o[i0] });
+    }
+    if (el.length < 50) continue;
+    const long = el.filter(x => x.pc > 0).length > el.filter(x => x.pc < 0).length;
+    el.sort((a, b) => long ? b.pc - a.pc : a.pc - b.pc);
+    const dt = [];
+    for (const x of el.slice(0, P.topn)) {
+      if (long ? !x.up : !x.dn) continue;
+      const t = sim(BT.D[x.s], day, long, P); if (t) { t.s = x.s; t.day = day; t.long = long; dt.push(t); }
+    }
+    dt.sort((a, b) => a.k - b.k); trades.push(...dt.slice(0, P.maxd));
+  }
+  return trades;
+}
+
+function stats(tr, key) {
+  let tot = 0, w = 0, gw = 0, gl = 0, pk = 0, dd = 0, R = 0;
+  for (const t of tr) { const p = t[key]; tot += p; R += p / t.risk; if (p > 0) { w++; gw += p; } else gl -= p; pk = Math.max(pk, tot); dd = Math.max(dd, pk - tot); }
+  return { n: tr.length, win: tr.length ? (100 * w / tr.length).toFixed(0) + "%" : "-", tot: tot.toFixed(0), avg: tr.length ? (tot / tr.length).toFixed(1) : "-",
+    pf: gl ? (gw / gl).toFixed(2) : "-", dd: dd.toFixed(0), R: R.toFixed(1) };
+}
+
+async function goBT(reload) {
+  try {
+    if (!LS.api) throw new Error("set Worker URL in Settings first");
+    if (reload || !BT.loaded) await loadData();
+    const [hh, mm] = $("blast").value.split(":").map(Number);
+    const P = { topn: +$("btop").value, risk: +$("brisk").value, maxd: +$("bmax").value, last: Math.floor((hh * 60 + mm - 555) / 5) };
+    const tr = runBT(P), A = stats(tr, "pA"), B = stats(tr, "pB");
+    const days = new Set(tr.map(t => t.day)).size;
+    $("bstat").textContent = `${Object.keys(BT.D).length} stocks, ${tr.length} trades on ${days} days`;
+    const row = (n, k) => `<tr><td class="l">${n}</td><td>${A[k]}</td><td>${B[k]}</td></tr>`;
+    $("btout").innerHTML = `<table><thead><tr><th class="l"></th><th>A: hold to 3:15</th><th>B: EMA10 / 3:15</th></tr></thead><tbody>` +
+      row("Trades", "n") + row("Win rate", "win") + row("Net P&amp;L (Rs)", "tot") + row("Avg / trade (Rs)", "avg") +
+      row("Profit factor", "pf") + row("Max drawdown (Rs)", "dd") + row("Total R", "R") + `</tbody></table>` +
+      `<div class="wrap" style="max-height:340px;overflow-y:auto;margin-top:10px"><table><thead><tr><th class="l">Date</th><th class="l">Stock</th><th>Side</th><th>Entry</th><th>SL</th><th>Qty</th><th>P&amp;L A</th><th>P&amp;L B</th></tr></thead><tbody>` +
+      tr.slice().reverse().map(t => `<tr><td class="l">${t.day.slice(5)}</td><td class="l">${t.s}</td><td class="${t.long ? "LONG" : "SHORT"}">${t.long ? "L" : "S"}</td><td>${t.entry.toFixed(2)}</td><td>${t.sl.toFixed(2)}</td><td>${t.qty}</td><td>${t.pA.toFixed(0)}</td><td>${t.pB.toFixed(0)}</td></tr>`).join("") + `</tbody></table></div>`;
+  } catch (e) { $("bstat").textContent = "Error: " + e.message; }
+}
+$("brun").onclick = () => goBT(false); $("breload").onclick = () => goBT(true);
 </script></body></html>
