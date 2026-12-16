@@ -56,6 +56,10 @@ const secs = d => d.getUTCHours() * 3600 + d.getUTCMinutes() * 60 + d.getUTCSeco
 const label = j => { const m = 555 + 5 * j; return String(m / 60 | 0).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); };
 const fresh = day => ({ day, stocks: {}, bias: null, cands: null, setups: {}, adv: 0, dec: 0, sent: {}, last: "-", err: "" });
 const dayStr = d => d.toISOString().slice(0, 10);
+async function getJSON(url) {
+  const r = await fetch(url), x = await r.text();
+  try { return JSON.parse(x); } catch (e) { throw new Error("HTTP " + r.status + " from " + url.slice(0, 60) + " -> " + x.replace(/\s+/g, " ").slice(0, 90)); }
+}
 let st = JSON.parse(LS.lvoc || "null");
 if (!st || st.day !== dayStr(istNow())) st = fresh(dayStr(istNow()));
 
@@ -121,7 +125,7 @@ async function poll() {
   const d = istNow(), t = secs(d), wd = d.getUTCDay();
   if (wd === 0 || wd === 6 || t < -60 || t > 7800) { st.err = "outside scan window (9:14 to 11:25 IST, Mon-Fri)"; return; }
   if (!LS.api) { st.err = "set Worker URL in Settings"; return; }
-  const j = await (await fetch(LS.api)).json();
+  const j = await getJSON(LS.api);
   if (!j.data) throw new Error(j.error || "NSE returned no data");
   st.err = ""; st.last = d.toISOString().slice(11, 19);
   if (t >= 0) update(j.data, t);
@@ -159,7 +163,7 @@ function parseYahoo(j) {
 
 async function loadData() {
   const base = LS.api.replace(/\/$/, "");
-  const nse = await (await fetch(base)).json();
+  const nse = await getJSON(base);
   const syms = [...new Set((nse.data || []).map(r => r.symbol).filter(s => s && !s.includes(" ")))];
   if (syms.length < 50) throw new Error("could not get the F&O list from the Worker");
   let done = 0, ok = 0; const q = syms.slice(); BT.D = {};
